@@ -599,3 +599,31 @@ Please also review our [Code of Conduct](CODE_OF_CONDUCT.md).
 Mobile MCP runs locally and communicates only with the devices you connect.
 See the Mobile Next privacy policy at https://mobilenext.ai/privacy for data
 collection, usage, retention, and contact information.
+
+## Optional local Code Mode
+
+Add `--code-mode` to your MCP client's server arguments (for example,
+`mcp-server-mobile --stdio --code-mode`), then reconnect. Remove the flag to
+turn it off. Streamable HTTP requires a loopback bind and a non-empty
+`MOBILEMCP_AUTH` bearer token when Code Mode is enabled.
+
+In a stdio MCP session, call the regular `mobile_list_available_devices` first.
+Then call `code_mode` with a `script` string:
+
+```js
+const info = await tools.server_info({});
+const devices = await tools.local_devices_snapshot({});
+return [info, devices];
+```
+
+It accepts at most eight calls and 4,096 characters, with empty argument
+objects and a return by name or array of names. It is not a JavaScript
+runtime. The snapshot contains only Android/iOS online counts and the age of
+the previous direct observation, never device IDs, names, versions, offline
+entries, or cloud providers. It returns `{"available": false}` after a failed
+list, after two minutes, in legacy robot mode, or when there is no prior
+observation in the same MCP instance. Streamable HTTP is stateless, so it
+cannot use a prior request's device observation; server metadata tools still
+work. Code Mode itself never probes devices, controls apps, executes shell
+commands, accesses the network, or reads files. Direct tools and existing
+default behavior are unchanged.

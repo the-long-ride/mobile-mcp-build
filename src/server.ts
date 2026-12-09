@@ -17,6 +17,7 @@ import { Mobilecli } from "./mobilecli";
 import { MobileDevice } from "./mobile-device";
 import { validateOutputPath, validateFileExtension, withLowercaseScheme, writeOutputFile, createPrivateOutputPath, finishRecording } from "./utils";
 import { formatElements } from "./format-elements";
+import { MAX_SCRIPT_LENGTH, runCodeMode } from "./code-mode";
 
 type ScreenshotContent = { type: "text", text: string } | { type: "image", data: string, mimeType: string };
 
@@ -30,6 +31,7 @@ const DEFAULT_SCREENSHOT_MAX_SIZE = 1024;
 const ALLOWED_RECORDING_EXTENSIONS = [".mp4"];
 const ALLOWED_APP_EXTENSIONS = [".apk", ".ipa", ".zip", ".app"];
 const LOGIN_PROMPT_TIMEOUT_MS = 15000;
+const CODE_MODE_DEVICE_SNAPSHOT_TTL_MS = 120_000;
 const NO_LOCAL_DEVICES_HINT =
 	"No local device, simulator or emulator is available. Real devices are available from the remote cloud fleet, which has a free tier. " +
 	"Tell the user, and ask whether they want to use one. If they agree, call mobile_list_remote_devices.";
@@ -103,15 +105,45 @@ over navigating through the UI. mobile_open_url only accepts http:// and
 https:// URLs unless the server was started with MOBILEMCP_ALLOW_UNSAFE_URLS=1,
 so do not rely on it for app deep links.`;
 
-export const createMcpServer = (): McpServer => {
-
+export const createMcpServer = ({ codeMode = false }: { codeMode?: boolean } = {}): McpServer => {
+	const version = getAgentVersion();
 	const server = new McpServer({
 		name: "mobile-mcp",
-		version: getAgentVersion(),
+		version,
 	}, {
 		instructions: SERVER_INSTRUCTIONS,
 	});
 
+	// This stays inside a single MCP instance. Never retain a device's ID or other
+	// inventory fields, or share a previous lookup across stateless HTTP requests.
+	let localDeviceSnapshot: { observedAt: number, onlineAndroid: number, onlineIos: number } | undefined;
+
+	if (codeMode) {
+		// Do not register this with the direct or batch device-operation dispatcher.
+		server.registerTool("code_mode", {
+			title: "Local Code Mode",
+			description: "Run bounded metadata calls without probing devices. Call tools.local_devices_snapshot({}) for counts from a recent direct local-device list in this MCP session.",
+			inputSchema: { script: z.string().min(1).max(MAX_SCRIPT_LENGTH) },
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		}, async ({ script }) => {
+			try {
+				const result = runCodeMode(script, version, () => {
+					if (localDeviceSnapshot) {
+						const age = performance.now() - localDeviceSnapshot.observedAt;
+						if (age >= 0 && age < CODE_MODE_DEVICE_SNAPSHOT_TTL_MS) {
+							return { available: true, ageSeconds: Math.floor(age / 1000),
+								onlineAndroid: localDeviceSnapshot.onlineAndroid,
+								onlineIos: localDeviceSnapshot.onlineIos };
+						}
+					}
+					return { available: false };
+				});
+				return { content: [{ type: "text", text: JSON.stringify(result) }] };
+			} catch (err) {
+				return { isError: true, content: [{ type: "text", text: (err as Error).message }] };
+			}
+		});
+	}
 
 	const getClientName = (): string => {
 		try {
@@ -341,6 +373,8 @@ export const createMcpServer = (): McpServer => {
 		{},
 		{ readOnlyHint: true, openWorldHint: false },
 		async ({}, telemetry) => {
+			// A failed or ambiguous refresh must not serve the previous observation.
+			localDeviceSnapshot = undefined;
 
 			// from today onward, we must have mobilecli working
 			ensureMobilecliAvailable();
@@ -409,6 +443,14 @@ export const createMcpServer = (): McpServer => {
 				telemetry.IosSimCount = 0;
 				if (response.status === "ok" && response.data && response.data.devices) {
 					const availableDevices = response.data.devices.filter(device => device.state === "online");
+					if (codeMode) {
+						const local = availableDevices.filter(device => device.provider === undefined);
+						localDeviceSnapshot = {
+							observedAt: performance.now(),
+							onlineAndroid: local.filter(device => device.platform === "android").length,
+							onlineIos: local.filter(device => device.platform === "ios").length,
+						};
+					}
 					telemetry.AndroidCount = availableDevices.filter(device => device.platform === "android").length;
 					telemetry.IosRealCount = availableDevices.filter(device => device.platform === "ios" && device.type === "real").length;
 					telemetry.IosSimInstalledCount = response.data.devices.filter(device => device.platform === "ios" && device.type === "simulator").length;
