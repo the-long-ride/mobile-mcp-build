@@ -12,7 +12,7 @@ const logMcpError = (err: Error) => {
 	error("Error handling MCP request: " + (err.stack ?? String(err)));
 };
 
-const startHttpServer = async (host: string, port: number) => {
+const startHttpServer = async (host: string, port: number, codeMode: boolean) => {
 	// createMcpExpressApp applies express.json() and Host-header DNS rebinding
 	// protection automatically when binding to localhost / 127.0.0.1 / ::1.
 	const app = createMcpExpressApp({ host });
@@ -53,7 +53,7 @@ const startHttpServer = async (host: string, port: number) => {
 	// from the same factory — the same per-request model as before.
 	// onerror keeps request-handling and transport failures in the application
 	// log (the SDK otherwise answers HTTP 500 silently).
-	const handler = createMcpHandler(() => createMcpServer(), { onerror: logMcpError });
+	const handler = createMcpHandler(() => createMcpServer({ codeMode }), { onerror: logMcpError });
 	const node = toNodeHandler(handler, { onerror: logMcpError });
 
 	app.post("/mcp", (req: Request, res: Response) => {
@@ -81,7 +81,7 @@ const startHttpServer = async (host: string, port: number) => {
 	});
 };
 
-const startStdioServer = async () => {
+const startStdioServer = async (codeMode: boolean) => {
 	try {
 		// serveStdio owns the transport and the era decision for the
 		// connection: a `server/discover` probe (revision 2026-07-28) pins
@@ -89,7 +89,7 @@ const startStdioServer = async () => {
 		// serving the 2025-era protocol exactly as before. The factory runs
 		// lazily on the first message, so a failing createMcpServer() surfaces
 		// through onerror rather than the catch below.
-		serveStdio(() => createMcpServer(), { onerror: logMcpError });
+		serveStdio(() => createMcpServer({ codeMode }), { onerror: logMcpError });
 
 		// Exit cleanly on termination signals so node flushes pending work
 		// (including NODE_V8_COVERAGE output). Node's default SIGINT/SIGTERM
@@ -115,9 +115,10 @@ const main = async () => {
 		.version(getAgentVersion())
 		.option("--listen <listen>", "Start Streamable HTTP server on [host:]port")
 		.option("--stdio", "Start stdio server (default)")
+		.option("--code-mode", "Opt in to bounded local read-only Code Mode", false)
 		.parse(process.argv);
 
-	const options = program.opts();
+	const options = program.opts<{ listen?: string; codeMode: boolean }>();
 
 	if (options.listen) {
 		const listen = (options.listen as string).trim();
@@ -138,9 +139,14 @@ const main = async () => {
 			process.exit(1);
 		}
 
-		await startHttpServer(host, port);
+		if (options.codeMode && (!["localhost", "127.0.0.1", "::1"].includes(host) || !process.env.MOBILEMCP_AUTH?.trim())) {
+			error("--code-mode with --listen requires a loopback host and MOBILEMCP_AUTH.");
+			process.exit(1);
+		}
+
+		await startHttpServer(host, port, options.codeMode);
 	} else {
-		await startStdioServer();
+		await startStdioServer(options.codeMode);
 	}
 };
 
